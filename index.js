@@ -5,6 +5,9 @@
 "use strict";
 const { Plugin, Menu, openTab, Dialog, getFrontend, showMessage } = require("siyuan");
 const CLOSED_TABS_KEY = "local-closed-tabs";
+const DIRECTORY_LIMIT = 3000;
+const SEARCH_PAGE_SIZE = 12;
+const DIRECTORY_NOTICE = `目录只读取前 ${DIRECTORY_LIMIT} 项。可回到首页搜索其他文档。`;
 const SIYUAN_NODE_ID = /^\d{14}-[a-z0-9]{7}$/;
 const closedTabSnapshot = tabs => JSON.stringify(tabs, (_key, value) =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -89,6 +92,13 @@ const suiteFileLabels = new Map([
   ["text", "文本文件"], ["pdf", "PDF 文件"]
 ]);
 const suiteFileKind = row => String(row?.ial ?? "").match(/(?:^|\s|\{)custom-cloud-document-kind\s*=\s*"([a-z-]+)"/)?.[1];
+const editableSuiteKinds = new Set(["spreadsheet", "mindmap", "whiteboard", "text"]);
+function documentIcon(row) {
+  const kind = suiteFileKind(row);
+  const icon = isFolderRow(row) ? "folder" : kind === "xmind" ? "mindmap" : suiteFileLabels.has(kind) ? kind : "file";
+  const title = icon === "folder" ? "文件夹" : suiteFileLabels.get(kind) || "文档";
+  return `<span class="cdh-row-icon cdh-list-icon-${icon}" title="${title}">${uiIcon(icon)}</span>`;
+}
 
 /** 把「xxx (Conflicted 2026-09-03 10:21:03) (Conflicted …)」压成「xxx ×3」，
  *  只冲突过一次的补上发生时间，否则同名的几条在侧栏里分不出来 */
@@ -399,7 +409,7 @@ class CloudDocsHome extends Plugin {
         this.syncViews();
         clearTimeout(this.documentEventTimer);
         this.documentEventTimer = setTimeout(() => {
-          if (!this.lifecycle.signal.aborted) this.afterDocChange().catch(error => this.trace?.("directory refresh failed: " + error.message));
+          if (!this.lifecycle.signal.aborted) this.afterDocChange({ external: true }).catch(error => this.trace?.("directory refresh failed: " + error.message));
         }, 250);
       }
     };
@@ -628,9 +638,11 @@ class CloudDocsHome extends Plugin {
     this.syncViews();
     this.navView?.render();
     try {
-      const docs = await this.fetchBoxDocs(box);
+      const page = {};
+      const docs = await this.fetchBoxDocs(box, page);
       if (nav.openBoxId !== box || this.boxDocsRequest !== request) return;
       nav.boxDocs = docs;
+      nav.boxTruncated = page.truncated;
     } catch (e) {
       if (nav.openBoxId !== box || this.boxDocsRequest !== request) return;
       nav.boxError = e?.message || String(e);
@@ -683,14 +695,31 @@ class CloudDocsHome extends Plugin {
     if (id === this.docCtxId) return;
     this.docCtxId = id;
     if (!id) { this.docCtx = null; this.navView?.render(); return; }
-    this.docCtx = { id, title: "", outline: null, backlinks: null };
+    const ctx = this.docCtx = { id, title: "", outline: null, backlinks: null, failed: new Set() };
     this.navView?.render();
+    await Promise.all([this.loadDocSection(ctx, "outline"), this.loadDocSection(ctx, "backlinks")]);
+  }
+
+  async loadDocSection(ctx, section) {
+    const current = () => this.docCtx === ctx && !this.lifecycle?.signal.aborted;
+    if (ctx.failed.delete(section)) this.navView?.render();
     try {
-      const [ol, bl] = await Promise.all([this.fetchOutline(id), this.fetchBacklinks(id)]);
-      if (this.docCtxId !== id) return;
-      this.docCtx = { id, title: ol.title, outline: ol.outline, backlinks: bl };
-      this.navView?.render();
-    } catch (e) { this.trace?.("docCtx failed: " + (e?.message || e)); }
+      if (section === "outline") {
+        const { title, outline } = await this.fetchOutline(ctx.id);
+        if (!current()) return;
+        ctx.title = title;
+        ctx.outline = outline;
+      } else {
+        const backlinks = await this.fetchBacklinks(ctx.id);
+        if (!current()) return;
+        ctx.backlinks = backlinks;
+      }
+    } catch (e) {
+      if (!current()) return;
+      ctx.failed.add(section);
+      this.trace?.(section + " failed: " + (e?.message || e));
+    }
+    this.navView?.render();
   }
 
   async fetchOutline(id) {
@@ -983,14 +1012,12 @@ class CloudDocsHome extends Plugin {
   }
 
 
-  async fetchState() {
-    const [nbData, docs, counts] = await Promise.all([
-      this.api("/api/notebook/lsNotebooks", {}),
-      this.api("/api/query/sql", { stmt: "SELECT id, box, path, hpath, content, updated FROM blocks WHERE type='d' AND id != box AND COALESCE(content,'') NOT LIKE '%(Conflicted %' ORDER BY updated DESC LIMIT 400" }),
-      this.fetchCountSnapshot()
+  async fetchState(round = {}) {
+    const [navigation, docs] = await Promise.all([
+      round.navState ??= this.fetchNavState(),
+      this.api("/api/query/sql", { stmt: "SELECT id, box, path, hpath, content, updated, ial FROM blocks WHERE type='d' AND id != box AND COALESCE(content,'') NOT LIKE '%(Conflicted %' ORDER BY updated DESC LIMIT 400" })
     ]);
-    const notebooks = (nbData.notebooks || []).slice().sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0));
-    const openNotebooks = notebooks.filter(n => !n.closed);
+    const { notebooks, openNotebooks } = navigation;
     const closedCount = notebooks.length - openNotebooks.length;
     const openBoxes = new Set(openNotebooks.map(n => n.id));
     const rows = this.mergePendingDocs(docs || []).filter(r => openBoxes.has(r.box) && !this.hideDeletedDoc(r.id));
@@ -998,10 +1025,9 @@ class CloudDocsHome extends Plugin {
     const newestByBox = {}; const seen = new Set();
     for (const r of rows) if (!seen.has(r.box)) { seen.add(r.box); newestByBox[r.box] = r; }
     const boxName = {}; for (const n of notebooks) boxName[n.id] = splitNotebookName(n.name).text;
-    const plugin = this;
     return {
       notebooks, openNotebooks, closedCount, rows, newestByBox, boxName,
-      get countMap() { return plugin.projectCounts(counts); },
+      get countMap() { return navigation.countMap; },
       get totalDocs() {
         const countMap = this.countMap;
         return openNotebooks.reduce((sum, n) => sum + (countMap[n.id] || 0), 0);
@@ -1046,12 +1072,14 @@ class CloudDocsHome extends Plugin {
     this.saveExpanded();
   }
 
-  /** 取某个笔记本下的全部文档（含 hpath 层级路径），用于库目录树。
+  /** 取某个笔记本下的目录文档（含 hpath 层级路径），多读一条判断是否截断。
    *  这里不做过过滤，冲突副本由渲染层收进「同步冲突」入口，避免把数据藏死。 */
-  async fetchBoxDocs(box) {
-    const indexed = await this.api("/api/query/sql", {
-      stmt: `SELECT id, box, path, hpath, content, updated, ial FROM blocks WHERE type='d' AND box='${sqlSafe(box)}' ORDER BY hpath LIMIT 3000`
+  async fetchBoxDocs(box, page = {}) {
+    const batch = await this.api("/api/query/sql", {
+      stmt: `SELECT id, box, path, hpath, content, updated, ial FROM blocks WHERE type='d' AND box='${sqlSafe(box)}' ORDER BY hpath, id LIMIT ${DIRECTORY_LIMIT + 1}`
     }) || [];
+    page.truncated = batch.length > DIRECTORY_LIMIT;
+    const indexed = page.truncated ? batch.slice(0, DIRECTORY_LIMIT) : batch;
     const rows = this.mergePendingDocs(indexed, box, true);
     const deleted = this.deletedDocs || new Map();
     for (const [id, item] of deleted) {
@@ -1094,9 +1122,11 @@ class CloudDocsHome extends Plugin {
     return false;
   }
 
-  async searchDocs(q) {
+  async searchDocs(q, offset = 0) {
+    if (!Number.isSafeInteger(offset) || offset < 0) throw Error("搜索位置无效");
     const rows = await this.api("/api/query/sql", {
-      stmt: `SELECT id, box, hpath, content, updated FROM blocks WHERE type='d' AND id != box AND COALESCE(content,'') NOT LIKE '%(Conflicted %' AND content LIKE '%${sqlSafe(q)}%' ESCAPE '\\' LIMIT 12`
+      stmt: `SELECT id, box, path, hpath, content, updated, ial FROM blocks WHERE type='d' AND id != box AND COALESCE(content,'') NOT LIKE '%(Conflicted %' AND content LIKE '%${sqlSafe(q)}%' ESCAPE '\\'
+             ORDER BY (content LIKE '${sqlSafe(q)}' ESCAPE '\\') DESC, updated DESC, id LIMIT ${SEARCH_PAGE_SIZE + 1} OFFSET ${offset}`
     });
     return rows || [];
   }
@@ -1135,38 +1165,59 @@ class CloudDocsHome extends Plugin {
      复制引用 / ID / Markdown、置顶、知识库改名与关闭。 */
 
   /** 增删改后就地刷新：导航树 + 内容区，不跳页、不额外开标签 */
-  async afterDocChange() {
+  async afterDocChange({ external = false } = {}) {
+    const revision = this.changeRevision = (this.changeRevision || 0) + 1;
+    const current = () => !this.lifecycle?.signal.aborted && this.changeRevision === revision;
+    if (this._afterTimer) clearTimeout(this._afterTimer);
+    if (this._reconcileTimer) clearTimeout(this._reconcileTimer);
     this.navView?.render();
     this.syncViews();
-    await this.refreshAllViews();
-    if (this.lifecycle?.signal.aborted) return;
-    // 思源的 SQL 索引有几百毫秒延迟：稍后再刷一次，免得树上还留着刚删掉的条目
-    clearTimeout(this._afterTimer);
-    clearTimeout(this._reconcileTimer);
-    this._afterTimer = setTimeout(() => { this.refreshAllViews().catch(() => { }); }, 1600);
-    this._reconcileTimer = setTimeout(() => { this.refreshAllViews().catch(() => { }); }, 5000);
+    const refresh = async () => {
+      const failed = await this.refreshAllViews();
+      return failed || this.pendingDocs?.size || this.deletedDocs?.size;
+    };
+    // 本地变更已被索引时无须重复查询。外部事件没有本地行可核对，保留延迟刷新。
+    const pending = await refresh();
+    if (!current() || (!external && !pending)) return;
+    this._afterTimer = setTimeout(async () => {
+      if (!current()) return;
+      const pending = await refresh().catch(() => true);
+      if (!current() || (!external && !pending)) return;
+      this._reconcileTimer = setTimeout(() => {
+        if (current()) this.refreshAllViews().catch(() => {});
+      }, 3400);
+    }, 1600);
   }
 
   async refreshAllViews() {
+    const revision = this.refreshRevision = (this.refreshRevision || 0) + 1;
     const nav = this.nav;
     const box = nav.openBoxId;
     if (box) {
       const request = this.boxDocsRequest = (this.boxDocsRequest || 0) + 1;
       try {
-        const docs = await this.fetchBoxDocs(box);
+        const page = {};
+        const docs = await this.fetchBoxDocs(box, page);
         if (nav.openBoxId === box && this.boxDocsRequest === request) {
           nav.boxDocs = docs;
+          nav.boxTruncated = page.truncated;
           nav.boxError = "";
         }
       } catch (e) {
         if (nav.openBoxId === box && this.boxDocsRequest === request) nav.boxError = e?.message || String(e);
       }
     }
-    if (this.navView) await this.navView.refresh();
-    // 首页内容也重拉一次：删掉的文档不该还留在「最近」里
-    for (const v of this.views) {
-      try { if (!v.disposed) { if (v.reload) await v.reload(); else v.render(); } } catch { }
-    }
+    // 同一轮的侧栏和多个首页共享查询结果。下一次刷新仍读取独立快照。
+    if (revision !== this.refreshRevision || this.lifecycle?.signal.aborted) return false;
+    const round = {};
+    const results = await Promise.allSettled([
+      this.navView?.refresh(round),
+      ...Array.from(this.views, async v => {
+        if (!v.disposed) return v.reload ? v.reload(false, round) : v.render();
+      })
+    ]);
+    if (results.some(result => result.status === "rejected")) return true;
+    return Boolean(nav.boxError || round.failed);
   }
 
   /** 内核 SQL 索引有几秒延迟，改完先在本地树上改掉，用户才觉得"点一下就生效" */
@@ -1371,6 +1422,16 @@ class CloudDocsHome extends Plugin {
   }
 
   async duplicateDoc(doc) {
+    const kind = suiteFileKind(doc);
+    if (editableSuiteKinds.has(kind)) {
+      const ok = await showModal({
+        title: "创建共用附件的副本",
+        okText: "继续创建关联副本",
+        body: `<p class="cdh-modal-text">副本和原文档将共用同一个${suiteFileLabels.get(kind)}附件。编辑任意一份，另一份也会改变。</p>
+          <p class="cdh-modal-tip">${kind === "whiteboard" ? "如需独立编辑，请取消并新建一张白板。" : "如需独立编辑，请取消并导出文件，换名后重新导入。"}</p>`
+      });
+      if (!ok) return;
+    }
     const data = await this.api("/api/filetree/duplicateDoc", { id: doc.id });
     const hp = String(data?.hPath || "");
     if (data?.id && hp) {
@@ -1384,19 +1445,43 @@ class CloudDocsHome extends Plugin {
     await this.afterDocChange();
   }
 
+  async documentLocation(id, expectedBox) {
+    const location = await this.api("/api/filetree/getPathByID", { id });
+    if (!expectedBox || location?.notebook !== expectedBox || !location.path?.endsWith("/" + id + ".sy")) {
+      throw Error("文档所在位置已改变或无法确认，请刷新目录后重试");
+    }
+    return { id, box: expectedBox, path: location.path };
+  }
+
+  // 首页可能没有加载对应目录，且标题路径可能重名。直接读取内核文档树，不依赖 SQL 索引。
+  async deletionScope(doc) {
+    const { box, path } = await this.documentLocation(doc.id, doc.box);
+    const result = await this.api("/api/filetree/listDocsByPath", {
+      notebook: box, path, showHidden: true, maxListCount: 0
+    });
+    if (!Array.isArray(result?.files) || result.files.some(file => !file?.id)) {
+      throw Error("无法确认子文档范围，已停止删除，请刷新目录后重试");
+    }
+    return { path, children: result.files.map(file => file.id).sort() };
+  }
+
   async removeDoc(doc) {
-    const hp = String(doc.hpath || "");
-    const kids = hp ? (this.nav.boxDocs || []).filter(d => d.id !== doc.id && String(d.hpath || "").startsWith(hp + "/")).length : 0;
+    const scope = await this.deletionScope(doc);
+    const kids = scope.children.length;
     const ok = await showModal({
       title: "删除文档",
       okText: "删除",
       danger: true,
       body: `<p class="cdh-modal-text">确定删除《<b>${esc(doc.content || "未命名文档")}</b>》吗？</p>
-        ${kids ? `<p class="cdh-modal-warn">它下面还有 ${kids} 篇子文档，会一起删除。</p>` : ""}
+        ${kids ? `<p class="cdh-modal-warn">下方的 ${kids} 篇直接子文档及其所有下级文档都会一起删除。</p>` : ""}
         <p class="cdh-modal-tip">删除后可以在思源「数据历史」里尝试恢复。</p>`
     });
     if (!ok) return;
     try {
+      const latest = await this.deletionScope(doc);
+      if (JSON.stringify(latest) !== JSON.stringify(scope)) {
+        throw Error("目录已变化，已停止删除，请重新确认删除范围");
+      }
       await this.api("/api/filetree/removeDocByID", { id: doc.id });
     } catch (e) {
       // 删失败也要重刷，别把已经不在库里的条目继续挂在树上
@@ -1416,6 +1501,8 @@ class CloudDocsHome extends Plugin {
     const boxes = (nb.notebooks || []).filter(n => !n.closed);
     if (!boxes.length) throw Error("没有打开的笔记本");
     let target = null;
+    let loadedBox = null;
+    let parents = new Set();
     const ok = await showModal({
       title: "移动到",
       okText: "移动",
@@ -1427,20 +1514,33 @@ class CloudDocsHome extends Plugin {
       onMount: card => {
         const boxSel = card.querySelector("[data-cdh-box]");
         const parSel = card.querySelector("[data-cdh-parent]");
+        const submit = card.querySelector("[data-cdh-ok]");
+        let request = 0;
         const fill = async () => {
           const box = boxSel.value;
-          parSel.innerHTML = '<option value="">库根目录</option><option disabled>正在读取…</option>';
+          const pending = ++request;
+          loadedBox = null;
+          submit.disabled = parSel.disabled = true;
+          parSel.innerHTML = '<option value="">正在读取…</option>';
           try {
-            const rows = (await this.fetchBoxDocs(box))
-              .filter(isVisibleDoc)
+            const page = {};
+            const docs = await this.fetchBoxDocs(box, page);
+            if (pending !== request || boxSel.value !== box) return;
+            const rows = docs
+              .filter(r => r.box === box && isVisibleDoc(r))
               .filter(r => box !== doc.box || !this.isSelfOrDescendant(doc, r))
               .sort((a, b) => String(a.hpath || "").localeCompare(String(b.hpath || ""), "zh-CN", { numeric: true }));
-            parSel.innerHTML = '<option value="">库根目录</option>' + rows.map(r => {
+            parSel.innerHTML = '<option value="">库根目录</option>' +
+              (page.truncated ? `<option disabled>${DIRECTORY_NOTICE}</option>` : "") + rows.map(r => {
               const label = String(r.hpath || "").replace(/^\/+/, "") || String(r.content || "");
               return `<option value="${esc(r.id)}">${esc(label)}</option>`;
             }).join("");
+            parents = new Set(rows.map(row => row.id));
+            loadedBox = box;
+            submit.disabled = parSel.disabled = false;
           } catch (e) {
-            parSel.innerHTML = '<option value="">库根目录</option>';
+            if (pending !== request || boxSel.value !== box) return;
+            parSel.innerHTML = '<option value="">读取失败，请重新选择知识库</option>';
             showMessage("读取目录失败：" + (e?.message || e), 3000, "error");
           }
         };
@@ -1448,7 +1548,11 @@ class CloudDocsHome extends Plugin {
         fill();
       },
       onSubmit: card => {
-        target = { box: card.querySelector("[data-cdh-box]").value, parent: card.querySelector("[data-cdh-parent]").value };
+        const box = card.querySelector("[data-cdh-box]").value;
+        const parent = card.querySelector("[data-cdh-parent]").value;
+        // 弹窗的回车快捷键也会直接调用 onSubmit。
+        if (!box || loadedBox !== box || (parent && !parents.has(parent))) return false;
+        target = { box, parent };
       }
     });
     if (!ok || !target) return;
@@ -1458,12 +1562,13 @@ class CloudDocsHome extends Plugin {
   async moveDocTo(doc, toID, targetBox = toID) {
     if (toID === doc.id) throw Error("不能移动到它自己下面");
     let destination = this.nav.boxDocs?.find(row => row.id === toID);
-    if (!destination && toID !== targetBox) {
+    if (toID !== targetBox) {
       const [location, hpath] = await Promise.all([
-        this.api("/api/filetree/getPathByID", { id: toID }),
+        this.documentLocation(toID, targetBox),
         this.api("/api/filetree/getHPathByID", { id: toID })
       ]);
-      destination = { box: location.notebook, path: location.path, hpath };
+      destination = { ...location, hpath };
+      if (this.isSelfOrDescendant(doc, destination)) throw Error("不能移动到自己的子文档下面");
     }
     const sourceRows = this.nav.boxDocs || [];
     await this.api("/api/filetree/moveDocsByID", { fromIDs: [doc.id], toID });
@@ -1531,7 +1636,7 @@ class CloudDocsHome extends Plugin {
       { icon: "iconFolder", label: "新建子文件夹", click: () => this.newFolderIn(doc.box, doc.hpath, doc.id) },
       { sep: true },
       { icon: "iconEdit", label: "重命名", click: () => this.renameDoc(doc) },
-      { icon: "iconCopy", label: "创建副本", click: () => this.duplicateDoc(doc) },
+      { icon: "iconCopy", label: editableSuiteKinds.has(suiteFileKind(doc)) ? "创建关联副本…" : "创建副本", click: () => this.duplicateDoc(doc) },
       { icon: "iconMove", label: "移动到…", click: () => this.moveDoc(doc) },
       folder
         ? { icon: "iconFiles", label: "取消文件夹标记", click: () => this.setFolderFlag(doc, false) }
@@ -1627,13 +1732,14 @@ class CloudDocsHome extends Plugin {
       btn.disabled = parentInput.disabled = true;
       status.textContent = "正在读取保存位置…";
       try {
-        const rows = await this.fetchBoxDocs(boxInput.value);
+        const page = {};
+        const rows = await this.fetchBoxDocs(boxInput.value, page);
         if (pending !== request) return;
         locations = rows.filter(isVisibleDoc).sort((a, b) => String(a.hpath || "").localeCompare(String(b.hpath || ""), "zh-CN", { numeric: true }));
         parentInput.innerHTML = '<option value="">笔记本根目录</option>' + locations.map(row =>
           `<option value="${esc(row.id)}">${esc(row.hpath)}</option>`).join("");
         if (locations.some(row => row.id === preferred)) parentInput.value = preferred;
-        status.textContent = "";
+        status.textContent = page.truncated ? DIRECTORY_NOTICE : "";
         btn.disabled = parentInput.disabled = false;
       } catch (e) {
         if (pending === request) status.textContent = "读取目录失败：" + (e?.message || e);
@@ -1864,15 +1970,16 @@ class NavView {
     });
   };
 
-  async refresh() {
+  async refresh(round = {}) {
     const request = this.refreshRequest = (this.refreshRequest || 0) + 1;
     try {
-      const state = await this.plugin.fetchNavState();
+      const state = await (round.navState ??= this.plugin.fetchNavState());
       if (this.disposed || request !== this.refreshRequest) return;
       this.state = state;
     }
     catch (e) {
       if (this.disposed || request !== this.refreshRequest) return;
+      round.failed = true;
       this.el.innerHTML = `<div class="cdh-side-tip cdh-error">导航加载失败：${esc(e?.message || e)}</div>`;
       return;
     }
@@ -1945,7 +2052,11 @@ class NavView {
     const nOl = ol ? ol.length : "";
     const nBl = bl ? bl.length : "";
     let body = "";
-    if (mode === "outline") {
+    const section = mode === "backlink" ? "backlinks" : mode;
+    if (ctx.failed?.has(section)) {
+      body = `<div class="cdh-side-tip">${mode === "outline" ? "大纲" : "反链"}读取失败
+        <button type="button" class="cdh-docbox-tab" data-act="retryDocSection" data-mode="${section}">重试</button></div>`;
+    } else if (mode === "outline") {
       body = ol === null
         ? `<div class="cdh-side-tip">正在读取大纲…</div>`
         : ol.length
@@ -1984,7 +2095,7 @@ class NavView {
     if (!nav.boxDocs) return `<div class="cdh-side-tip">正在读取…</div>`;
     const docs = (nav.boxDocs || []).filter(isVisibleDoc);
     const conflicts = (nav.boxDocs || []).filter(isConflictDoc);
-    let html = "";
+    let html = nav.boxTruncated ? `<div class="cdh-side-tip">${DIRECTORY_NOTICE}</div>` : "";
     // 冲突入口放树顶：库很大时它要滚到底才看得见，等于藏起来
     if (conflicts.length) {
       html += `
@@ -2239,6 +2350,11 @@ class NavView {
       return;
     }
     if (act === "settings") return plugin.openSettingsDialog();
+    if (act === "retryDocSection") {
+      const section = el.dataset.mode;
+      if (plugin.docCtx?.failed?.has(section)) return plugin.loadDocSection(plugin.docCtx, section);
+      return;
+    }
     if (act === "docTab") {
       const mode = el?.dataset.mode || "outline";
       nav.docTab = nav.docTab === mode ? "" : mode;
@@ -2273,7 +2389,8 @@ class HomeView {
       if (!t || !root.contains(t)) return;
       e.preventDefault(); e.stopPropagation();
       const id = t.dataset.id;
-      const doc = (this.state?.rows || []).find(x => x.id === id)
+      const doc = (t.classList.contains("cdh-search-result") && this.searchRows?.find(row => row.id === id))
+        || (this.state?.rows || []).find(x => x.id === id)
         || (this.plugin.nav.boxDocs || []).find(x => x.id === id)
         || (id ? { id, box: t.dataset.box || "", hpath: t.dataset.hpath || "", content: t.dataset.title || "" } : null);
       if (!doc) return;
@@ -2327,6 +2444,7 @@ class HomeView {
   hideSearch() {
     clearTimeout(this.searchTimer);
     this.searchVersion++;
+    this.searchRows = [];
     const box = this.root.querySelector(".cdh-search-box");
     if (!box) return;
     box.classList.remove("cdh-search-open");
@@ -2334,21 +2452,22 @@ class HomeView {
   }
 
   /** 数据变了但不想闪"正在加载"：静默重拉，保持滚动位置 */
-  async reload(showError = false) {
+  async reload(showError = false, round = {}) {
     const request = this.stateRequest = (this.stateRequest || 0) + 1;
     const current = () => !this.disposed && this.stateRequest === request;
     try {
-      const state = await this.plugin.fetchState();
+      const state = await (round.homeState ??= this.plugin.fetchState(round));
       if (!current()) return;
       this.state = state;
     } catch (error) {
+      round.failed = true;
       if (showError && current()) this.root.innerHTML = `<div class="cdh-loading cdh-error">${esc(error?.message || error)}</div>`;
       return;
     }
     this.render();
   }
 
-  async doSearch(q) {
+  async doSearch(q, offset = 0) {
     const results = this.root.querySelector(".cdh-search-results");
     if (!results || !q) return;
     const version = ++this.searchVersion;
@@ -2356,15 +2475,25 @@ class HomeView {
       this.root.querySelector(".cdh-search-results") === results &&
       this.root.querySelector("[data-cdh-search]")?.value.trim() === q;
     try {
-      const rows = await this.plugin.searchDocs(q);
+      const batch = await this.plugin.searchDocs(q, offset);
       if (!isCurrent()) return;
+      const page = batch.slice(0, SEARCH_PAGE_SIZE);
+      this.searchOffset = offset + page.length;
+      const combined = offset ? [...this.searchRows, ...page] : page;
+      const rows = this.searchRows = [...new Map(combined.map(row => [row.id, row])).values()];
+      const scrollTop = offset ? results.scrollTop : 0;
       results.parentElement.classList.add("cdh-search-open");
-      results.innerHTML = rows.length
+      const items = rows.length
         ? rows.map(r => `<div class="cdh-search-result" role="option" aria-selected="false" data-act="open" data-id="${esc(r.id)}" data-menu="doc"
-            data-box="${esc(r.box)}" data-hpath="${esc(r.hpath || "")}" data-title="${esc(r.content)}"><span class="cdh-row-icon">${uiIcon("file")}</span><div><b>${esc(prettyDocName(r.content))}</b><small>${esc(this.state.boxName[r.box] || "")}${esc(r.hpath || "")}</small></div></div>`).join("")
+            data-box="${esc(r.box)}" data-hpath="${esc(r.hpath || "")}" data-title="${esc(r.content)}">${documentIcon(r)}<div><b>${esc(prettyDocName(r.content))}</b><small>${esc(this.state.boxName[r.box] || "")}${esc(r.hpath || "")}</small></div></div>`).join("")
         : '<div class="cdh-search-empty">没有匹配的文档标题</div>';
+      results.innerHTML = items + (batch.length > SEARCH_PAGE_SIZE
+        ? `<button type="button" class="b3-button b3-button--text" data-act="moreSearch">已显示 ${rows.length} 条，显示更多</button>`
+        : "");
+      results.scrollTop = scrollTop;
     } catch {
       if (!isCurrent()) return;
+      if (offset) { showMessage("读取更多结果失败，请重试", 3000, "error"); return; }
       results.parentElement.classList.add("cdh-search-open");
       results.innerHTML = '<div class="cdh-search-empty" role="status">搜索失败，请重新输入</div>';
     }
@@ -2379,6 +2508,16 @@ class HomeView {
       this.browseParent = "";
     }
     const prev = keepScroll ? (this.root.querySelector(".cdh-pane")?.scrollTop || 0) : 0;
+    // 后台刷新时保持输入框和结果节点原位，保留输入法组词、焦点与键盘选中项。
+    const main = !nav.openBoxId && this.root.querySelector(".cdh-home-main");
+    if (main) {
+      const summary = this.root.querySelector(".cdh-greet p");
+      if (summary) summary.textContent = this.homeSummary();
+      main.innerHTML = this.homeMainHTML();
+      const pane = this.root.querySelector(".cdh-pane");
+      if (pane) pane.scrollTop = prev;
+      return;
+    }
     // 导航常驻在 Dock 里，标签页内只剩内容区，整块宽度都留给内容
     this.root.innerHTML = `
       <div class="cdh-shell cdh-shell--single">
@@ -2388,16 +2527,18 @@ class HomeView {
     if (pane) pane.scrollTop = prev;
   }
 
+  homeSummary() {
+    return `${this.state.openNotebooks.length} 个知识库 · ${this.state.totalDocs} 篇文档`;
+  }
+
   homePaneHTML() {
-    const s = this.state;
-    const pinned = s.config.pins.filter(p => p.id && p.title);
     return `
       <header class="cdh-banner cdh-banner--home">
         <div class="cdh-box-banner-content">
         <div class="cdh-banner-top">
           <div class="cdh-home-title">
             <span class="cdh-box-cover">${uiIcon("book")}</span>
-            <div class="cdh-greet"><h1>知识库</h1><p>${s.openNotebooks.length} 个知识库 · ${s.totalDocs} 篇文档</p></div>
+            <div class="cdh-greet"><h1>知识库</h1><p>${this.homeSummary()}</p></div>
           </div>
           <div class="cdh-banner-actions">
             <button class="cdh-gear" data-act="settings" aria-label="首页设置" title="首页设置">⚙</button>
@@ -2411,8 +2552,13 @@ class HomeView {
         </div>
         </div>
       </header>
-      <main class="cdh-main cdh-home-main">
-        ${pinned.length ? `<section class="cdh-section">
+      <main class="cdh-main cdh-home-main">${this.homeMainHTML()}</main>`;
+  }
+
+  homeMainHTML() {
+    const s = this.state;
+    const pinned = s.config.pins.filter(p => p.id && p.title);
+    return `${pinned.length ? `<section class="cdh-section">
           <div class="cdh-section-head"><h2>快捷访问</h2></div>
           <div class="cdh-pins">
             ${pinned.map(p => `
@@ -2436,14 +2582,13 @@ class HomeView {
             ${s.recent.map(r => `
               <div class="cdh-recent-row" data-act="open" data-id="${esc(r.id)}" data-menu="doc"
                    data-box="${esc(r.box)}" data-hpath="${esc(r.hpath || "")}" data-title="${esc(r.content)}">
-                <span class="cdh-row-icon">${uiIcon("file")}</span>
+                ${documentIcon(r)}
                 <div class="cdh-recent-text"><b>${esc(prettyDocName(r.content))}</b><small>${esc(s.boxName[r.box] || "")}${r.hpath ? " · " + esc(String(r.hpath).replace(/^\/+/, "")) : ""}</small></div>
                 <time>${esc(relTime(r.updated))}</time>
                 <button class="cdh-pin-add" data-act="pin" data-id="${esc(r.id)}" data-title="${esc(r.content)}" title="置顶">📌</button>
               </div>`).join("") || '<div class="cdh-hint">还没有文档，点右上角「新建」开始</div>'}
           </div>
-        </section>
-      </main>`;
+        </section>`;
   }
 
   notebookCard(n) {
@@ -2470,7 +2615,7 @@ class HomeView {
     const { text } = splitNotebookName(n.name);
     const docs = this.treeDocs();
     const conflicts = this.conflictDocs();
-    const count = this.boxDocs ? docs.length : (s.countMap[n.id] || 0);
+    const count = this.boxDocs && !this.plugin.nav.boxTruncated ? docs.length : (s.countMap[n.id] || 0);
     const byId = new Map(docs.map(doc => [doc.id, doc]));
     const byPath = new Map(docs.filter(doc => doc.path).map(doc => [doc.path, doc.id]));
     const byTitlePath = new Map(docs.map(doc => [doc.hpath, doc.id]));
@@ -2551,6 +2696,7 @@ class HomeView {
             <button data-act="sort" data-mode="time" class="${this.sortMode === "time" ? "is-on" : ""}">更新</button>
           </div>
         </div>
+        ${this.boxDocs && this.plugin.nav.boxTruncated ? `<div class="cdh-hint">${DIRECTORY_NOTICE}</div>` : ""}
         <div class="cdh-recent">${body}</div>
         </section>
         ${conflicts.length ? `<div class="cdh-hint cdh-hint--conflict">这个库还有 ${conflicts.length} 个同步冲突副本（标题带 <code>(Conflicted …)</code>），已折叠到左侧目录底部，需要时点开查看，不建议当作正文使用。</div>` : ""}
@@ -2584,6 +2730,14 @@ class HomeView {
       return this.render(false);
     }
     if (act === "create-here") return this.plugin.openCreateDialog(s, nav.openBoxId, id || "");
+    if (act === "moreSearch") {
+      const input = this.root.querySelector("[data-cdh-search]");
+      if (!input?.value.trim()) return;
+      el.disabled = true;
+      try { await this.doSearch(input.value.trim(), this.searchOffset); }
+      finally { el.disabled = false; }
+      return;
+    }
     if (act === "open" && id) {
       if (el?.classList.contains("cdh-search-result")) {
         const input = this.root.querySelector("[data-cdh-search]");

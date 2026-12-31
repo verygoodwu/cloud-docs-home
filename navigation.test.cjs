@@ -673,3 +673,267 @@ test("document changes render local rows before a slow directory fetch resolves"
     await pending;
   } finally {delete context.setTimeout;delete context.clearTimeout;}
 });
+
+function interceptModal(t, open) {
+  const original = context.showModal;
+  context.showModal = open;
+  t.after(() => { context.showModal = original; });
+}
+
+test("delete checks hidden direct children by physical path from home and same-name folders", async t => {
+  const plugin = directoryRefreshFixture();
+  const doc = { id: "parent", box: "A", hpath: "/同名", path: "/parent.sy" };
+  let prompts = 0;
+  plugin.api = async (path, body) => {
+    if (path.endsWith("getPathByID")) {
+      assert.equal(body.id, doc.id);
+      return { notebook: doc.box, path: doc.path };
+    }
+    assert.equal(path, "/api/filetree/listDocsByPath");
+    assert.equal(body.path, doc.path);
+    assert.equal(body.notebook, doc.box);
+    assert.equal(body.maxListCount, 0);
+    assert.equal(body.showHidden, true);
+    return { files: [{ id: "child" }] };
+  };
+  interceptModal(t, ({ body }) => {
+    prompts++;
+    assert.match(body, /1 篇直接子文档及其所有下级文档/);
+    return false;
+  });
+  plugin.nav.boxDocs = null;
+  await plugin.removeDoc(doc);
+  plugin.nav.boxDocs = [doc, { id: "child", path: "/parent/child.sy", hpath: "/同名/1" },
+    { id: "unrelated", path: "/other/unrelated.sy", hpath: "/同名/2" }];
+  await plugin.removeDoc(doc);
+  assert.equal(prompts, 2);
+});
+
+test("delete stops when children change during confirmation or cannot be checked", async t => {
+  const plugin = directoryRefreshFixture();
+  plugin.afterDocChange = async () => {};
+  let children = [];
+  let deletes = 0;
+  plugin.api = async path => {
+    if (path.endsWith("getPathByID")) return { notebook: "book-b", path: "/doc-b.sy" };
+    if (path.endsWith("listDocsByPath")) return { files: children };
+    if (path.endsWith("removeDocByID")) deletes++;
+  };
+  interceptModal(t, () => { children = [{ id: "added" }]; return true; });
+  await assert.rejects(plugin.removeDoc(documentInBookB), /目录已变化/);
+  children = null;
+  await assert.rejects(plugin.removeDoc(documentInBookB), /无法确认/);
+  assert.equal(deletes, 0);
+  children = [{ id: "added" }];
+  await plugin.removeDoc(documentInBookB);
+  assert.equal(deletes, 1);
+});
+
+test("move selector ignores late notebook responses and blocks submission until ready", async t => {
+  const plugin = directoryRefreshFixture();
+  const pending = new Map();
+  plugin.api = async () => ({ notebooks: [{ id: "A" }, { id: "B" }] });
+  plugin.fetchBoxDocs = id => new Promise(resolve => pending.set(id, resolve));
+  const box = { value: "A", addEventListener(type, fn) { this.change = fn; } };
+  const parent = { value: "" };
+  const button = {};
+  const card = { querySelector: key => ({ "[data-cdh-box]": box, "[data-cdh-parent]": parent, "[data-cdh-ok]": button })[key] };
+  let move;
+  plugin.moveDocTo = async (...args) => { move = args; };
+  interceptModal(t, async ({ onMount, onSubmit }) => {
+    onMount(card);
+    assert.equal(button.disabled, true);
+    assert.equal(onSubmit(card), false);
+    box.value = "B";
+    const second = box.change();
+    assert.equal(onSubmit(card), false);
+    pending.get("B")([{ id: "folder-b", box: "B", hpath: "/目标" }]);
+    await second;
+    pending.get("A")([{ id: "folder-a", box: "A", hpath: "/来源" }]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(button.disabled, false);
+    assert.equal(parent.disabled, false);
+    assert.match(parent.innerHTML, /folder-b/);
+    assert.doesNotMatch(parent.innerHTML, /folder-a/);
+    parent.value = "folder-a";
+    assert.equal(onSubmit(card), false);
+    parent.value = "folder-b";
+    return onSubmit(card) !== false;
+  });
+  await plugin.moveDoc(documentInBookB);
+  assert.deepEqual(move, [documentInBookB, "folder-b", "B"]);
+});
+
+test("move rechecks a cached parent's notebook before calling the kernel", async () => {
+  const plugin = directoryRefreshFixture();
+  plugin.nav.boxDocs = [{ id: "folder", box: "A", path: "/folder.sy" }];
+  const calls = [];
+  plugin.api = async endpoint => {
+    calls.push(endpoint);
+    if (endpoint.endsWith("getPathByID")) return { notebook: "B", path: "/folder.sy" };
+    return "/target";
+  };
+  await assert.rejects(plugin.moveDocTo(documentInBookB, "folder", "A"), /位置已改变/);
+  assert.equal(calls.includes("/api/filetree/moveDocsByID"), false);
+});
+
+test("a failing backlinks request keeps outline usable and can retry separately", async () => {
+  const plugin = directoryRefreshFixture();
+  plugin.nav.docTab = "backlink";
+  let outlineQueries = 0, backlinkQueries = 0;
+  plugin.fetchOutline = async () => { outlineQueries++; return { title: "文档", outline: [{ name: "标题" }] }; };
+  plugin.fetchBacklinks = async () => {
+    if (++backlinkQueries === 1) throw Error("offline");
+    return [{ id: "back", doc: "引用文档" }];
+  };
+  const view = Object.assign(Object.create(NavView.prototype), { plugin });
+  await plugin.syncDocContext("doc");
+  assert.match(view.docBoxHTML(), /反链读取失败/);
+  assert.equal(plugin.docCtx.outline[0].name, "标题");
+  await view.onAction("retryDocSection", null, { closest: () => null, dataset: { mode: "backlinks" } });
+  assert.match(view.docBoxHTML(), /引用文档/);
+  assert.equal(outlineQueries, 1);
+  assert.equal(backlinkQueries, 2);
+});
+
+test("fast document switches discard earlier context even on return to the same ID", async () => {
+  const plugin = directoryRefreshFixture();
+  let finish;
+  plugin.fetchOutline = () => new Promise(resolve => { finish = resolve; });
+  plugin.fetchBacklinks = async () => [];
+  const stale = plugin.syncDocContext("doc");
+  plugin.fetchOutline = async () => ({ title: "新标题", outline: [] });
+  await plugin.syncDocContext("other");
+  await plugin.syncDocContext("doc");
+  finish({ title: "旧标题", outline: [] });
+  await stale;
+  assert.equal(plugin.docCtx.title, "新标题");
+});
+
+test("a settled change shares one snapshot across sidebar and multiple home views", async () => {
+  const plugin = directoryRefreshFixture();
+  plugin.config = { pins: [] };
+  const calls = [];
+  const doc = { id: "new", box: "book-a", path: "/new.sy", hpath: "/新文档" };
+  plugin.addDocLocal(doc);
+  plugin.api = async (endpoint, { stmt }) => {
+    calls.push(stmt || endpoint);
+    if (!stmt) return { notebooks: [{ id: "book-a" }] };
+    if (stmt.includes("COUNT")) return [{ id: "", box: "book-a", c: 1 }, doc];
+    return [doc];
+  };
+  plugin.navView = Object.assign(Object.create(NavView.prototype), { plugin, render() {} });
+  plugin.views = [1, 2].map(() => Object.assign(Object.create(HomeView.prototype), { plugin, render() {} }));
+  await plugin.afterDocChange();
+  assert.equal(plugin.pendingDocs.size, 0);
+  assert.equal(plugin._afterTimer, undefined);
+  assert.equal(calls.length, 4);
+  assert.equal(plugin.navView.state.countMap["book-a"], 1);
+  assert.equal(plugin.views[0].state.totalDocs, 1);
+  assert.equal(plugin.views[1].state.recent[0].id, doc.id);
+  await plugin.afterDocChange();
+  assert.equal(calls.length, 8);
+});
+
+test("recent and search keep file types and prompt before sharing an editable attachment", async t => {
+  const plugin = directoryRefreshFixture();
+  plugin.config = { pins: [] };
+  plugin.nav.openBoxId = null;
+  const row = { ...documentInBookB, content: "示例", ial: 'custom-cloud-document-kind="mindmap"' };
+  plugin.api = async (endpoint, body) => {
+    if (endpoint.endsWith("lsNotebooks")) return { notebooks: [{ id: row.box }] };
+    assert.equal(endpoint, "/api/query/sql");
+    if (body.stmt.includes("COUNT")) return [];
+    assert.match(body.stmt, /path, hpath, content, updated, ial/);
+    return [row];
+  };
+  const main = {}, summary = {}, pane = { scrollTop: 42 };
+  const input = { value: "示例", selectionStart: 1 };
+  const results = { parentElement: { classList: { add() {} } } };
+  const root = {
+    querySelector: key => ({ ".cdh-pane": pane, ".cdh-home-main": main, ".cdh-greet p": summary,
+      "[data-cdh-search]": input, ".cdh-search-results": results })[key],
+    set innerHTML(_) { assert.fail("refresh cannot detach the focused input"); }
+  };
+  const view = Object.assign(Object.create(HomeView.prototype), { plugin, root, searchVersion: 0 });
+  await view.reload();
+  await view.doSearch(input.value);
+  await view.reload();
+  assert.match(results.innerHTML, /cdh-list-icon-mindmap/);
+  assert.match(main.innerHTML, /cdh-list-icon-mindmap/);
+  assert.equal(input.selectionStart, 1);
+  assert.equal(pane.scrollTop, 42);
+  let prompts = 0;
+  interceptModal(t, ({ body }) => { prompts++; assert.match(body, /共用同一个脑图附件/); return false; });
+  await plugin.duplicateDoc(view.searchRows[0]);
+  await plugin.duplicateDoc(view.state.recent[0]);
+  assert.equal(prompts, 2);
+});
+
+test("search paginates on demand and ignores old results after changing the query", async () => {
+  const plugin = directoryRefreshFixture();
+  const input = { value: "示例" };
+  const results = { parentElement: { classList: { add() {} } } };
+  const root = { querySelector: key => key === ".cdh-search-results" ? results : input };
+  const view = Object.assign(Object.create(HomeView.prototype), {
+    plugin, root, searchVersion: 0, state: { boxName: {} }
+  });
+  const rows = Array.from({ length: 24 }, (_, i) => ({ ...documentInBookB, id: String(i), content: "示例" + i }));
+  const offsets = [];
+  plugin.api = async (endpoint, { stmt }) => {
+    assert.match(stmt, /ORDER BY \(content LIKE .* DESC, updated DESC, id LIMIT 13 OFFSET/);
+    const offset = Number(stmt.match(/OFFSET (\d+)$/)[1]);
+    offsets.push(offset);
+    return rows.slice(offset, offset + 13);
+  };
+  await view.doSearch(input.value);
+  assert.equal(view.searchRows.length, 12);
+  assert.match(results.innerHTML, /显示更多/);
+  results.scrollTop = 75;
+  await view.onAction("moreSearch", null, {});
+  assert.deepEqual(offsets, [0, 12]);
+  assert.equal(view.searchRows.length, 24);
+  assert.doesNotMatch(results.innerHTML, /显示更多/);
+  assert.equal(results.scrollTop, 75);
+  const outdated = view.doSearch(input.value);
+  input.value = "下一个词";
+  await outdated;
+  assert.equal(view.searchRows.length, 24);
+});
+
+test("directory indicates truncation only if the kernel has returned an extra row", async () => {
+  const plugin = directoryRefreshFixture();
+  const rows = Array.from({ length: 3000 }, (_, i) => ({ id: "row" + i, box: "book-a" }));
+  plugin.api = async (endpoint, { stmt }) => {
+    assert.match(stmt, /ORDER BY hpath, id LIMIT 3001/);
+    return rows;
+  };
+  plugin.views = [];
+  const view = Object.assign(Object.create(NavView.prototype), { plugin, buildTree() {}, renderTree: () => "" });
+  await plugin.refreshAllViews();
+  assert.doesNotMatch(view.sideTreeHTML(), /只读取前/);
+  rows.push({ id: "extra", box: "book-a" });
+  await plugin.refreshAllViews();
+  assert.equal(plugin.nav.boxDocs.length, 3000);
+  assert.match(view.sideTreeHTML(), /只读取前 3000 项/);
+});
+
+test("a delayed local refresh stops when the directory has caught up", async t => {
+  const plugin = directoryRefreshFixture();
+  const timers = [];
+  context.setTimeout = (callback, delay) => timers.push({ callback, delay });
+  context.clearTimeout = () => {};
+  t.after(() => { delete context.setTimeout; delete context.clearTimeout; });
+  plugin.views = [];
+  const doc = { id: "doc", box: "book-a", path: "/doc.sy", hpath: "/新建" };
+  plugin.addDocLocal(doc);
+  let reads = 0;
+  plugin.api = async () => ++reads > 1 ? [doc] : [];
+  await plugin.afterDocChange();
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 1600);
+  await timers.shift().callback();
+  assert.equal(reads, 2);
+  assert.equal(plugin.pendingDocs.size, 0);
+  assert.equal(timers.length, 0);
+});
