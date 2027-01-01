@@ -937,3 +937,37 @@ test("a delayed local refresh stops when the directory has caught up", async t =
   assert.equal(plugin.pendingDocs.size, 0);
   assert.equal(timers.length, 0);
 });
+
+test("unloading cancels pending startup, including retries and late config responses", async t => {
+  const timers = new Map();
+  const saved = { setTimeout: context.setTimeout, clearTimeout: context.clearTimeout, document: context.document };
+  t.after(() => Object.assign(context, saved));
+  context.setTimeout = fn => { timers.set(fn, fn); return fn; };
+  context.clearTimeout = fn => timers.delete(fn);
+  context.document = { querySelector: () => null };
+  const plugin = Object.assign(directoryRefreshFixture(), {
+    lifecycle: new AbortController(), views: new Set(), loadConfig: async () => ({})
+  });
+  let opens = 0;
+  await plugin.ensureStartupHome(() => opens++);
+  const [first] = timers.keys();
+  timers.delete(first);
+  first();
+  const [retry] = timers.keys();
+  assert.equal(typeof retry, "function");
+  plugin.onunload();
+  assert.equal(timers.size, 0);
+  plugin.lifecycle = new AbortController();
+  retry(); // already queued by the old session
+  assert.equal(opens, 0);
+  let resolve;
+  const config = new Promise(r => { resolve = r; });
+  plugin.loadConfig = () => config;
+  const startup = plugin.ensureStartupHome(() => opens++);
+  plugin.ensureNavTab();
+  plugin.onunload();
+  plugin.lifecycle = new AbortController();
+  resolve({});
+  await startup;
+  assert.equal(timers.size, 0);
+});

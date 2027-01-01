@@ -493,8 +493,10 @@ class CloudDocsHome extends Plugin {
   /* ---------- 用知识库首页取代思源的空白欢迎页 ---------- */
 
   setupEmptyPageTakeover() {
+    const signal = this.lifecycle.signal;
     this.emptyViews = new Map(); // panel 元素 -> HomeView
     const scan = () => {
+      if (signal.aborted) return;
       // 面板被思源复用成文档编辑区、或已被销毁 → 回收视图并还原原生 DOM
       for (const [panel, view] of [...this.emptyViews]) {
         if (!panel.isConnected || !panel.contains(view.root)) {
@@ -790,14 +792,15 @@ class CloudDocsHome extends Plugin {
 
   /** 启动后把左侧默认停在导航上；不可见才点，否则会把开着的面板 toggle 关掉 */
   ensureNavTab() {
+    const signal = this.lifecycle.signal;
     const once = () => {
-      if (this.navVisible()) return;
+      if (signal.aborted || this.navVisible()) return;
       this.navTabTries = (this.navTabTries || 0) + 1;
       if (this.navTabTries > 5) return;
       document.querySelector(`#dockLeft .dock__item[data-type="${this.name}cdhDock"]`)?.click();
       this.navTabTimer = setTimeout(once, 600);
     };
-    const go = () => { clearTimeout(this.navTabTimer); this.navTabTries = 0; this.navTabTimer = setTimeout(once, 900); };
+    const go = () => { if (signal.aborted) return; clearTimeout(this.navTabTimer); this.navTabTries = 0; this.navTabTimer = setTimeout(once, 900); };
     this.loadConfig().then(cfg => { if (cfg.navOnStartup !== false) go(); }, go);
   }
 
@@ -809,6 +812,7 @@ class CloudDocsHome extends Plugin {
    * ④ 顺带同步当前文档的大纲/反链。
    */
   startNavGuard() {
+    const signal = this.lifecycle.signal;
     document.addEventListener("click", event => {
       const item = event.target instanceof Element ? event.target.closest("#dockLeft .dock__item") : null;
       if (!item) return;
@@ -827,7 +831,7 @@ class CloudDocsHome extends Plugin {
         this.nativeTipAt = Date.now();
         showMessage("文档树 / 大纲 / 反链已由左侧「云文档」导航接管", 2600);
       }
-      setTimeout(() => { if (this.leftColumnOpen() && !this.navVisible()) this.showNav(); }, 30);
+      setTimeout(() => { if (!signal.aborted && this.leftColumnOpen() && !this.navVisible()) this.showNav(); }, 30);
     }, { capture: true, signal: this.lifecycle.signal });
 
     const tick = () => {
@@ -861,22 +865,25 @@ class CloudDocsHome extends Plugin {
    * 有空白欢迎页就直接取代它（不新开标签）；已恢复首页标签就切过去；都没有才新开一个。
    */
   async ensureStartupHome(open) {
+    const signal = this.lifecycle.signal;
     let cfg;
     try { cfg = await this.loadConfig(); } catch { cfg = { pins: [] }; }
-    if (cfg.openOnStartup === false) return;
+    if (signal.aborted || cfg.openOnStartup === false) return;
     let retried = false;
     const settle = () => {
+      if (signal.aborted) return;
       this.trace?.("settle homeTab=" + !!this.homeTab?.headElement?.isConnected + " empty=" + document.querySelectorAll(".layout__empty").length);
       if (this.homeTab?.headElement?.isConnected) { open(); return; }
       const empty = document.querySelector(".layout__empty");
       if (empty && this.emptyViews) { this.mountEmptyPage(empty); return; }
-      if (!retried) { retried = true; setTimeout(settle, 600); return; }
+      if (!retried) { retried = true; this.startupTimer = setTimeout(settle, 600); return; }
       open();
     };
-    setTimeout(settle, 600);
+    this.startupTimer = setTimeout(settle, 600);
   }
 
   onunload() {
+    clearTimeout(this.startupTimer);
     clearTimeout(this.documentEventTimer);
     clearTimeout(this.closedTabTimer);
     if (this.onClosedTabDelete) this.eventBus.off("ws-main", this.onClosedTabDelete);
